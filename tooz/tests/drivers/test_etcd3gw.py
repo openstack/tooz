@@ -13,8 +13,10 @@
 #    License for the specific language governing permissions and limitations
 #    under the License.
 
-from testtools import testcase
+import typing
 from unittest import mock
+
+from testtools import testcase
 
 import tooz.coordination
 import tooz.drivers.etcd3gw as etcd3gw_driver
@@ -57,3 +59,50 @@ class TestEtcd3Gw(testcase.TestCase):
             api_path='/v3alpha/',
             timeout=42,
         )
+
+
+class TestEtcd3GwLock(testcase.TestCase):
+    """A lock is a key with a lease: it is held while the lease lives."""
+
+    def setUp(self):
+        super().setUp()
+        self.client = mock.patch('etcd3gw.client').start().return_value
+        self.addCleanup(mock.patch.stopall)
+        self.client.transaction.return_value = {'succeeded': True}
+        leases = iter(range(1, 10))
+        self.client.lease.side_effect = lambda ttl: mock.Mock(
+            id=next(leases), **{'refresh.return_value': ttl}
+        )
+        self.coord = tooz.coordination.get_coordinator(
+            'etcd3+http://',
+            tooz.tests.get_random_uuid(),
+        )
+        self.coord.start(start_heart=False)
+        self.addCleanup(self.coord.stop)
+        lock = self.coord.get_lock(b'lock')
+        assert isinstance(lock, etcd3gw_driver.Etcd3Lock)
+        self.lock = lock
+        self.assertTrue(self.lock.acquire(blocking=False))
+        # The lock's lease, a mock of the client's.
+        self.refresh = typing.cast(mock.Mock, self.lock._lease).refresh
+
+    def test_heartbeat_keeps_a_lock_whose_lease_is_refreshed(self):
+        self.assertTrue(self.lock.heartbeat())
+        self.assertTrue(self.lock.acquired)
+        self.refresh.assert_called_once_with()
+
+    def test_heartbeat_tells_a_lock_whose_lease_expired(self):
+        # The lease expired before the refresh (etcd out of reach, or the
+        # heart late, for longer than the TTL): the key went with it.
+        self.refresh.return_value = -1
+        self.assertFalse(self.lock.heartbeat())
+        self.assertFalse(self.lock.acquired)
+        # The coordinator's heartbeat beats it no more.
+        self.refresh.reset_mock()
+        self.coord.heartbeat()
+        self.refresh.assert_not_called()
+
+    def test_the_coordinator_heartbeat_tells_an_expired_lease_too(self):
+        self.refresh.return_value = -1
+        self.coord.heartbeat()
+        self.assertFalse(self.lock.acquired)

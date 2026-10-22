@@ -1,0 +1,6 @@
+---
+fixes:
+  - |
+    The ``etcd3gw`` driver no longer reports a lock as held once its lease
+    has expired, for example when etcd was out of reach for longer than
+    the lease's TTL, while another holder could already acquire it.

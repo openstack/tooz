@@ -170,7 +170,14 @@ class Etcd3Lock(locking.Lock):
     def heartbeat(self) -> bool:
         with self._exclusive_access:
             if self.acquired:
-                self._lease.refresh()
+                if self._lease.refresh() == -1:
+                    LOG.warning(
+                        'Lease %s of lock %s expired: the lock is lost',
+                        self._lease.id,
+                        self.name,
+                    )
+                    self._coord._acquired_locks.discard(self)
+                    return False
                 return True
         return False
 
