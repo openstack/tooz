@@ -883,6 +883,74 @@ class TestRedisWriteRetries(tests.TestWithCoordinator):
             self._coord.leave_group, exceptions.ConnectionError("reply lost")
         )
 
+    def test_retried_join_and_leave_report_success(self):
+        with self._lost_reply("EVALSHA"):
+            self._coord.join_group(self.group_id).get()
+        self.assertIn(self.group_id, self._coord._joined_groups)
+        members = self._coord.get_members(self.group_id).get()
+        self.assertIn(self.member_id, members)
+        with self._lost_reply("EVALSHA"):
+            self._coord.leave_group(self.group_id).get()
+        self.assertNotIn(self.group_id, self._coord._joined_groups)
+        members = self._coord.get_members(self.group_id).get()
+        self.assertNotIn(self.member_id, members)
+
+    def test_first_tries_still_raise(self):
+        self._coord.join_group(self.group_id).get()
+        self.assertRaises(
+            coordination.MemberAlreadyExist,
+            self._coord.join_group(self.group_id).get,
+        )
+        # The member is still this coordinator's to leave.
+        self.assertIn(self.group_id, self._coord._joined_groups)
+        self._coord.leave_group(self.group_id).get()
+        self.assertRaises(
+            coordination.MemberNotJoined,
+            self._coord.leave_group(self.group_id).get,
+        )
+        self.assertNotIn(self.group_id, self._coord._joined_groups)
+
+    def test_failed_join_is_not_left_on_stop(self):
+        # A second coordinator with the same member ID.
+        other = coordination.get_coordinator(self.url, self.member_id)
+        other.start()
+        self._coord.join_group(self.group_id).get()
+        self.assertRaises(
+            coordination.MemberAlreadyExist,
+            other.join_group(self.group_id).get,
+        )
+        # stop() leaves every group the coordinator joined.
+        other.stop()
+        members = self._coord.get_members(self.group_id).get()
+        self.assertIn(self.member_id, members)
+
+    def test_retried_create_and_delete_report_success(self):
+        group = self.group_id + b"-2"
+        with self._lost_reply("EVALSHA"):
+            self._coord.create_group(group).get()
+        self.assertIn(group, self._coord.get_groups().get())
+        with self._lost_reply("EVALSHA"):
+            self._coord.delete_group(group).get()
+        self.assertNotIn(group, self._coord.get_groups().get())
+
+    def test_retry_that_finds_its_work_done_warns(self):
+        group = self.group_id + b"-2"
+        for operation in (
+            self._coord.create_group,
+            self._coord.join_group,
+            self._coord.leave_group,
+            self._coord.delete_group,
+        ):
+            with (
+                self._lost_reply("EVALSHA"),
+                self.assertLogs("tooz.drivers.redis", "WARNING") as logs,
+            ):
+                operation(group).get()
+            [message] = logs.output
+            self.assertIn(repr(group), message)
+            self.assertIn("may have been lost", message)
+            self.assertIn("same member ID", message)
+
     def test_retried_reads_and_updates_succeed(self):
         # Each operation retries by its own decorator.
         self._coord.join_group(self.group_id, {"v": 1}).get()

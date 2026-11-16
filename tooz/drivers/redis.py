@@ -329,7 +329,10 @@ class RedisDriver(
     with its token until the lock expires, ``lock_timeout`` after it was
     taken. A release whose reply was lost after Redis deleted the key still
     returns False: the retry cannot tell that from a lock that expired or
-    passed to another owner.
+    passed to another owner. A retried join, leave, group creation or
+    deletion that finds its work already done reports success. It logs a
+    warning, because another coordinator with the same member ID, or working
+    on the same group, may have done it instead.
 
     General recommendations/usage considerations:
 
@@ -884,13 +887,25 @@ return removed
         except KeyError:
             raise tooz.ToozError("Redis driver has not been started")
 
+    @staticmethod
+    def _warn_found_done(operation: str, group_id: bytes) -> None:
+        LOG.warning(
+            "Retried Redis %s of group %r found its work already done: "
+            "the reply to a failed try may have been lost, or another "
+            "coordinator with the same member ID or group did it first",
+            operation,
+            group_id,
+        )
+
     def create_group(
         self, group_id: bytes
     ) -> coordination.CoordinatorResult[None]:
         script = self._get_script('create_group')
+        tries = itertools.count()
 
         @_retry_on_disconnect(self.retry_timeout)
         def _create_group(script: RedisScript) -> None:
+            retried = next(tries) > 0
             encoded_group = self._encode_group_id(group_id)
             keys = [
                 encoded_group,
@@ -902,7 +917,10 @@ return removed
             result = script(keys=keys, args=args)
             result = strutils.bool_from_string(result)
             if not result:
-                raise coordination.GroupAlreadyExist(group_id)
+                if not retried:
+                    raise coordination.GroupAlreadyExist(group_id)
+                # A failed try may have created it already.
+                self._warn_found_done('creation', group_id)
 
         return RedisFutureResult(self._submit(_create_group, script))
 
@@ -934,17 +952,24 @@ return removed
         encoded_group = self._encode_group_id(group_id)
         encoded_member_id = self._encode_member_id(self._member_id)
         script = self._get_script('leave_group')
+        tries = itertools.count()
 
         @_retry_on_disconnect(self.retry_timeout)
         def _leave_group() -> None:
+            retried = next(tries) > 0
             result = int(
                 script(keys=[encoded_group], args=[encoded_member_id])
             )
+            self._joined_groups.discard(group_id)
             if result == -1:
                 raise coordination.GroupNotCreated(group_id)
             if result == 0:
-                raise coordination.MemberNotJoined(group_id, self._member_id)
-            self._joined_groups.discard(group_id)
+                if not retried:
+                    raise coordination.MemberNotJoined(
+                        group_id, self._member_id
+                    )
+                # A failed try may have left the group already.
+                self._warn_found_done('leave', group_id)
 
         return RedisFutureResult(self._submit(_leave_group))
 
@@ -1081,9 +1106,11 @@ return removed
         encoded_group = self._encode_group_id(group_id)
         encoded_member_id = self._encode_member_id(self._member_id)
         script = self._get_script('join_group')
+        tries = itertools.count()
 
         @_retry_on_disconnect(self.retry_timeout)
         def _join_group() -> None:
+            retried = next(tries) > 0
             result = int(
                 script(
                     keys=[encoded_group],
@@ -1093,9 +1120,12 @@ return removed
             if result == -1:
                 raise coordination.GroupNotCreated(group_id)
             if result == 0:
-                raise coordination.MemberAlreadyExist(
-                    group_id, self._member_id
-                )
+                if not retried:
+                    raise coordination.MemberAlreadyExist(
+                        group_id, self._member_id
+                    )
+                # A failed try may have joined already.
+                self._warn_found_done('join', group_id)
             self._joined_groups.add(group_id)
 
         return RedisFutureResult(self._submit(_join_group))
@@ -1104,9 +1134,11 @@ return removed
         self, group_id: bytes
     ) -> coordination.CoordinatorResult[None]:
         script = self._get_script('delete_group')
+        tries = itertools.count()
 
         @_retry_on_disconnect(self.retry_timeout)
         def _delete_group(script: RedisScript) -> None:
+            retried = next(tries) > 0
             keys = [
                 self._encode_group_id(group_id),
                 self._groups,
@@ -1115,6 +1147,10 @@ return removed
                 self._encode_group_id(group_id, apply_namespace=False),
             ]
             result = int(script(keys=keys, args=args))
+            if result == -1 and retried:
+                # A failed try may have deleted it already.
+                self._warn_found_done('deletion', group_id)
+                return
             if result in (-1, -2):
                 raise coordination.GroupNotCreated(group_id)
             if result == -3:
