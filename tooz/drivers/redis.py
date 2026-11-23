@@ -563,10 +563,10 @@ return removed
             for key in ('username', 'password'):
                 if 'sentinel_' + key in kwargs:
                     sentinel_kwargs[key] = kwargs.pop('sentinel_' + key)
-            sentinel_server = sentinel.Sentinel(  # type: ignore[no-untyped-call]
+            sentinel_server = sentinel.Sentinel(
                 sentinel_hosts, sentinel_kwargs=sentinel_kwargs, **kwargs
             )
-            master_client = sentinel_server.master_for(sentinel_name)  # type: ignore[no-untyped-call]
+            master_client = sentinel_server.master_for(sentinel_name)
             # The master_client is a redis.Redis using a
             # Sentinel managed connection pool.
             return cast(redis.Redis, master_client), sentinel_server
