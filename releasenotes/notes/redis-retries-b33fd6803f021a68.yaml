@@ -37,3 +37,8 @@ fixes:
     the connection keeps failing. These operations used watched
     transactions, which redis-py restarts after a connection error or a
     timeout. They now use atomic scripts.
+  - |
+    A Redis lock acquisition that is retried after a connection error now
+    gets the lock if its failed try had already taken it, renewed for the
+    whole ``lock_timeout``. It used to wait for that lock to expire, or fail
+    when not blocking.

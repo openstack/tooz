@@ -13,6 +13,7 @@
 import contextlib
 import itertools
 import time
+import types
 from typing import Any
 from unittest import mock
 
@@ -688,6 +689,83 @@ class TestRedisRetries(testcase.TestCase):
         self.assertTrue(lock.release())
         self.assertEqual(b"theirs", lock._lock.local.token)
 
+    def test_acquire_retries_with_the_token(self):
+        driver = self._driver("redis://host")
+        client = driver._client = mock.Mock()
+        # The client's encoding, which need not be UTF-8.
+        encoder = client.get_encoder.return_value
+        encoder.encode.side_effect = lambda value: value.encode("utf-16")
+        lock = driver.get_lock(b"name")
+        lock._lock = mock.Mock(local=types.SimpleNamespace(token=None))
+        tokens = []
+
+        def lost_reply(blocking, blocking_timeout, token):
+            # The lock was taken, but the reply was lost.
+            tokens.append(token)
+            client.get.return_value = token.encode("utf-16")
+            raise exceptions.ConnectionError("reset")
+
+        lock._lock.acquire.side_effect = lost_reply
+        self.assertTrue(lock.acquire(blocking=False))
+        # The retry found the lock held with its token, and renewed it.
+        self.assertEqual(1, lock._lock.acquire.call_count)
+        lock._lock.reacquire.assert_called_once_with()
+        self.assertEqual(tokens[0].encode("utf-16"), lock._lock.local.token)
+        self.assertTrue(lock.acquired)
+
+    def test_acquire_retry_acquires_again_after_expiry(self):
+        driver = self._driver("redis://host")
+        client = driver._client = mock.Mock()
+        client.get_encoder.return_value.encode.side_effect = str.encode
+        lock = driver.get_lock(b"name")
+        lock._lock = mock.Mock(local=types.SimpleNamespace(token=None))
+        tokens = []
+
+        def acquire(blocking, blocking_timeout, token):
+            tokens.append((token, lock._lock.local.token))
+            if len(tokens) == 1:
+                # The lock was taken, but the reply was lost.
+                client.get.return_value = token.encode()
+                raise exceptions.ConnectionError("reset")
+            return True
+
+        lock._lock.acquire.side_effect = acquire
+        # The lock expires before the retry can renew it. One renewal fails
+        # to connect first.
+        lock._lock.reacquire.side_effect = [
+            exceptions.ConnectionError("reset"),
+            exceptions.LockNotOwnedError("expired"),
+        ]
+        self.assertTrue(lock.acquire(blocking=False))
+        self.assertEqual(2, lock._lock.reacquire.call_count)
+        # The last try acquired the lock again, with the same token, and
+        # without leaving the token of the lost lock in place.
+        self.assertEqual(
+            [(tokens[0][0], None)] * 2,
+            tokens,
+        )
+        self.assertTrue(lock.acquired)
+
+    def test_acquire_retry_waits_only_for_the_rest(self):
+        driver = self._driver("redis://host")
+        client = driver._client = mock.Mock()
+        client.get.return_value = None
+        lock = driver.get_lock(b"name")
+        lock._lock = mock.Mock(local=types.SimpleNamespace(token=None))
+        timeouts = []
+
+        def acquire(blocking, blocking_timeout, token):
+            timeouts.append(blocking_timeout)
+            if len(timeouts) == 1:
+                self.clock.sleep(4)
+                raise exceptions.ConnectionError("reset")
+            return True
+
+        lock._lock.acquire.side_effect = acquire
+        self.assertTrue(lock.acquire(blocking=10))
+        # 4 seconds waiting, then 1 second before the retry.
+        self.assertEqual([10, 5], timeouts)
+
     def test_group_operations_are_retried(self):
         driver = self._driver("redis://host")
         client = driver._client = mock.Mock()
@@ -823,3 +901,51 @@ class TestRedisWriteRetries(tests.TestWithCoordinator):
                 self.group_id
             ).get()
         self.assertEqual({"v": 2}, with_caps[self.member_id])
+
+    def test_retried_acquire_after_a_lost_reply(self):
+        with self._lost_reply("SET"):
+            lock = self._coord.get_lock(tests.get_random_uuid())
+            self.assertTrue(lock.acquire(blocking=False))
+        self.assertTrue(lock.is_still_owner())
+        self.assertTrue(lock.release())
+
+    @contextlib.contextmanager
+    def _lost_reply_then(self, change):
+        """Lose the reply to SET, then change the lock as the retry looks.
+
+        ``change`` is the name of a client method, called with the lock's
+        key and the further arguments.
+        """
+        method, *args = change
+        with self._lost_reply("SET"):
+            lock = self._coord.get_lock(tests.get_random_uuid())
+            assert isinstance(lock, redis_driver.RedisLock)
+            get = lock._client.get
+
+            def get_then_change(name):
+                value = get(name)
+                getattr(lock._client, method)(name, *args)
+                return value
+
+            with mock.patch.object(lock._client, "get", get_then_change):
+                yield lock
+
+    def _assert_whole_timeout(self, lock):
+        assert isinstance(self._coord, redis_driver.RedisDriver)
+        remaining = lock._client.pttl(lock.name)
+        self.assertGreater(remaining, self._coord.lock_timeout * 1000 - 500)
+
+    def test_retried_acquire_renews_the_lock(self):
+        # The retry comes late: the lock is about to expire.
+        with self._lost_reply_then(("pexpire", 500)) as lock:
+            self.assertTrue(lock.acquire(blocking=False))
+        self._assert_whole_timeout(lock)
+        self.assertTrue(lock.release())
+
+    def test_retried_acquire_after_the_lock_expired(self):
+        # The lock expires just after the retry found it.
+        with self._lost_reply_then(("delete",)) as lock:
+            self.assertTrue(lock.acquire(blocking=False))
+        self.assertTrue(lock.is_still_owner())
+        self._assert_whole_timeout(lock)
+        self.assertTrue(lock.release())
