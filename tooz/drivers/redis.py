@@ -27,7 +27,6 @@ from oslo_utils import netutils
 from oslo_utils import strutils
 from oslo_utils import versionutils
 import redis
-from redis import client
 from redis.commands.core import Script as RedisScript
 from redis import exceptions
 from redis import sentinel
@@ -224,13 +223,9 @@ class RedisDriver(
     - http://redis.io/topics/sentinel
     - http://redis.io/topics/cluster-spec
 
-    Note that this client will itself retry on transaction failure (when they
-    keys being watched have changed underneath the current transaction).
-    Currently the number of attempts that are tried is infinite (this might
-    be addressed in https://github.com/andymccurdy/redis-py/issues/566 when
-    that gets worked on). See http://redis.io/topics/transactions for more
-    information on this topic. Group reads do not use such transactions, so
-    concurrent joins and leaves do not restart them.
+    Group reads do not use transactions; group writes use atomic scripts.
+    redis-py restarts a watched transaction without limit, when the watched
+    keys change or the connection fails.
 
     General recommendations/usage considerations:
 
@@ -413,6 +408,23 @@ if redis.call("hexists", group_key, member_id) == 0 then
 end
 redis.call("hset", group_key, member_id, caps)
 return 1
+""",
+        'join_group': """
+local group_key = KEYS[1]
+local member_id = ARGV[1]
+local caps = ARGV[2]
+if redis.call("exists", group_key) == 0 then
+    return -1
+end
+return redis.call("hset", group_key, member_id, caps)
+""",
+        'leave_group': """
+local group_key = KEYS[1]
+local member_id = ARGV[1]
+if redis.call("exists", group_key) == 0 then
+    return -1
+end
+return redis.call("hdel", group_key, member_id)
 """,
         'prune_members': """
 -- Extract *all* the variables (so we can easily know what they are)...
@@ -759,27 +771,19 @@ return removed
     ) -> coordination.CoordinatorResult[None]:
         encoded_group = self._encode_group_id(group_id)
         encoded_member_id = self._encode_member_id(self._member_id)
+        script = self._get_script('leave_group')
 
-        def _leave_group(p: client.Pipeline) -> None:
-            if not p.exists(encoded_group):
-                raise coordination.GroupNotCreated(group_id)
-            p.multi()
-            p.hdel(encoded_group, encoded_member_id)
-            c = p.execute()[0]
-            if c == 0:
-                raise coordination.MemberNotJoined(group_id, self._member_id)
-            else:
-                self._joined_groups.discard(group_id)
-
-        assert self._client is not None
-        return RedisFutureResult(
-            self._submit(
-                self._client.transaction,  # type: ignore[arg-type]
-                _leave_group,
-                encoded_group,
-                value_from_callable=True,
+        def _leave_group() -> None:
+            result = int(
+                script(keys=[encoded_group], args=[encoded_member_id])
             )
-        )
+            if result == -1:
+                raise coordination.GroupNotCreated(group_id)
+            if result == 0:
+                raise coordination.MemberNotJoined(group_id, self._member_id)
+            self._joined_groups.discard(group_id)
+
+        return RedisFutureResult(self._submit(_leave_group))
 
     def _prune_members(
         self, encoded_group: bytes, member_ids: list[bytes]
@@ -910,31 +914,24 @@ return removed
     ) -> coordination.CoordinatorResult[None]:
         encoded_group = self._encode_group_id(group_id)
         encoded_member_id = self._encode_member_id(self._member_id)
+        script = self._get_script('join_group')
 
-        def _join_group(p: client.Pipeline) -> None:
-            if not p.exists(encoded_group):
+        def _join_group() -> None:
+            result = int(
+                script(
+                    keys=[encoded_group],
+                    args=[encoded_member_id, self._dumps(capabilities)],
+                )
+            )
+            if result == -1:
                 raise coordination.GroupNotCreated(group_id)
-
-            p.multi()
-            p.hset(encoded_group, encoded_member_id, self._dumps(capabilities))
-            c = p.execute()[0]
-            if c == 0:
-                # Field already exists...
+            if result == 0:
                 raise coordination.MemberAlreadyExist(
                     group_id, self._member_id
                 )
-            else:
-                self._joined_groups.add(group_id)
+            self._joined_groups.add(group_id)
 
-        assert self._client is not None
-        return RedisFutureResult(
-            self._submit(
-                self._client.transaction,  # type: ignore[arg-type]
-                _join_group,
-                encoded_group,
-                value_from_callable=True,
-            )
-        )
+        return RedisFutureResult(self._submit(_join_group))
 
     def delete_group(
         self, group_id: bytes

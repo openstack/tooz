@@ -38,11 +38,13 @@ _CLIENT_METHODS = (
 class TestRedis(testcase.TestCase):
     FAKE_URL = "redis://mocked-not-really-localhost"
 
-    def _start_coordinator(self, mock_client_cls: Any) -> Any:
+    def _start_coordinator(
+        self, mock_client_cls: Any, member_id: bytes | None = None
+    ) -> Any:
         client = mock_client_cls.return_value
         client.info.return_value = {"redis_version": "8.0.0"}
         coordinator = coordination.get_coordinator(
-            self.FAKE_URL, tests.get_random_uuid()
+            self.FAKE_URL, member_id or tests.get_random_uuid()
         )
         coordinator.start(start_heart=False)
         return coordinator, client
@@ -85,6 +87,16 @@ class TestRedis(testcase.TestCase):
                 error = self.assertRaises(expected, result.get)
                 self.assertIs(expected, type(error))
                 self.assertIs(failure, error.__cause__)
+
+    @mock.patch("tooz.drivers.redis.redis.Redis")
+    def test_reserved_member_id_is_refused_at_once(self, mock_client_cls):
+        coordinator, client = self._start_coordinator(
+            mock_client_cls, redis_driver.RedisDriver.GROUP_EXISTS
+        )
+        self.addCleanup(coordinator.stop)
+        for method in (coordinator.join_group, coordinator.leave_group):
+            self.assertRaises(ValueError, method, b'group')
+        client.register_script.return_value.assert_not_called()
 
     @mock.patch("tooz.drivers.redis.redis.Redis")
     def test_stop_closes_the_client(self, mock_client_cls):
@@ -367,3 +379,20 @@ class TestRedisGroupReads(tests.TestWithCoordinator):
                     self.assertIs(failure, error.__cause__)
                     prune.assert_called()
                     self.assertTrue(self._in_group(gone))
+
+
+class TestRedisWriteRetries(tests.TestWithCoordinator):
+    def setUp(self):
+        super().setUp()
+        if not isinstance(self._coord, redis_driver.RedisDriver):
+            self.skipTest("Redis driver only")
+        self._coord.create_group(self.group_id).get()
+
+    def test_group_writes_do_not_watch(self):
+        with mock.patch.object(
+            redis_client.Pipeline,
+            "watch",
+            side_effect=AssertionError("group writes must not WATCH"),
+        ):
+            self._coord.join_group(self.group_id).get()
+            self._coord.leave_group(self.group_id).get()

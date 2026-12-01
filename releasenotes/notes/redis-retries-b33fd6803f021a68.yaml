@@ -1,0 +1,15 @@
+---
+issues:
+  - |
+    With Redis Sentinel and Redis older than 7.0, writes done by scripts
+    can fail after a failover until the next heartbeat reconnects the
+    service to the new primary. These include creating, deleting, joining
+    and leaving groups, updating capabilities and releasing locks. Older
+    Redis servers wrap the read-only error from a demoted primary in a
+    script error, which redis-py does not treat as a failover.
+fixes:
+  - |
+    Joining or leaving a Redis group no longer retries without limit while
+    the connection keeps failing. These operations used watched
+    transactions, which redis-py restarts after a connection error or a
+    timeout. They now use atomic scripts.
