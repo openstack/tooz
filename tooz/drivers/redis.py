@@ -21,14 +21,17 @@ import functools
 import logging
 import string
 import threading
+import time
 from typing import Any, ParamSpec, TypeVar, cast
 
 from oslo_utils import netutils
 from oslo_utils import strutils
 from oslo_utils import versionutils
 import redis
+from redis import backoff
 from redis.commands.core import Script as RedisScript
 from redis import exceptions
+from redis import retry
 from redis import sentinel
 
 import tooz
@@ -42,41 +45,77 @@ P = ParamSpec('P')
 R = TypeVar('R')
 
 
-def _handle_failures(
-    n_tries: int = 15,
+#: Delay before each retry of an operation: a random part of 0.1 s, then of
+#: 0.2 s, and so on, up to 1 s.
+_RETRY_BACKOFF = backoff.ExponentialWithJitterBackoff(cap=1, base=0.05)
+
+
+def _retry_on_disconnect(
+    retry_timeout: float,
 ) -> Callable[[Callable[P, R]], Callable[P, R]]:
-    """Translates common redis exceptions into tooz exceptions.
+    """Call again after a connection error or a timeout.
 
-    This also enables retrying on certain exceptions.
-
-    :param func: the function to act on
-    :param n_tries: the number of retries
+    A call is tried again for up to ``retry_timeout`` seconds after its
+    first failure. This is the driver's only retry: it turns redis-py's own
+    retries off (see RedisDriver._make_client), because they nest.
+    Authentication failures, which redis-py reports as connection errors,
+    are not retried.
     """
 
     def inner(func: Callable[P, R]) -> Callable[P, R]:
         @functools.wraps(func)
         def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
-            ntries = n_tries
-            while ntries:
+            # The time for retries starts at the first failure, so that a
+            # first try that waits for a whole socket_timeout does not use
+            # it up.
+            deadline = None
+            failures = 0
+            while True:
                 try:
                     return func(*args, **kwargs)
-                except exceptions.ConnectionError as e:
-                    # retry ntries times and then raise a connection error
-                    ntries -= 1
-                    if not ntries:
-                        LOG.debug(
-                            "Redis connection error, "
-                            "retry limit has been reached, aborting - %s",
-                            e,
-                        )
-                        raise coordination.ToozConnectionError(str(e)) from e
+                except exceptions.AuthenticationError:
+                    # Refused credentials stay refused.
+                    raise
+                except (
+                    exceptions.ConnectionError,
+                    exceptions.TimeoutError,
+                ) as e:
+                    now = time.monotonic()
+                    if deadline is None:
+                        deadline = now + retry_timeout
+                    if now >= deadline:
+                        raise
+                    failures += 1
                     LOG.debug("Redis connection error, will retry - %s", e)
+                    # The delay reaches its cap after a few failures; the
+                    # backoff would overflow a float after 1023.
+                    delay = _RETRY_BACKOFF.compute(min(failures, 10))
+                    time.sleep(min(delay, deadline - now))
 
-                except exceptions.TimeoutError as e:
-                    raise coordination.ToozConnectionError(str(e)) from e
-                except exceptions.RedisError as e:
-                    raise coordination.ToozError(str(e)) from e
-            raise RuntimeError("unreachable")
+        return wrapper
+
+    return inner
+
+
+def _handle_failures() -> Callable[[Callable[P, R]], Callable[P, R]]:
+    """Retry, then translate redis exceptions into tooz exceptions.
+
+    For methods of the driver and of its locks, which retry as the driver's
+    ``retry_timeout`` says.
+    """
+
+    def inner(func: Callable[P, R]) -> Callable[P, R]:
+        @functools.wraps(func)
+        def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+            retry_timeout: float = getattr(args[0], 'retry_timeout')
+            try:
+                return _retry_on_disconnect(retry_timeout)(func)(
+                    *args, **kwargs
+                )
+            except (exceptions.ConnectionError, exceptions.TimeoutError) as e:
+                raise coordination.ToozConnectionError(str(e)) from e
+            except exceptions.RedisError as e:
+                raise coordination.ToozError(str(e)) from e
 
         return wrapper
 
@@ -85,7 +124,7 @@ def _handle_failures(
 
 @contextlib.contextmanager
 def _translate_failures() -> Iterator[None]:
-    """Translates redis exceptions raised by asynchronous operations."""
+    """Translates redis exceptions into tooz exceptions."""
     try:
         yield
     except (exceptions.ConnectionError, exceptions.TimeoutError) as e:
@@ -110,6 +149,7 @@ class RedisLock(locking.Lock):
         self._lock = client.lock(name, timeout=timeout, thread_local=False)  # type: ignore[arg-type]
         self._coord = coord
         self._client = client
+        self.retry_timeout = coord.retry_timeout
 
     @_handle_failures()
     def is_still_owner(self) -> bool:
@@ -141,11 +181,12 @@ class RedisLock(locking.Lock):
                 self._coord._acquired_locks.add(self)
         return bool(acquired)
 
-    @_handle_failures()
     def release(self) -> bool:
-        with self._exclusive_access:
+        with self._exclusive_access, _translate_failures():
             try:
-                self._lock.release()
+                # redis-py's release() keeps the token when it fails, so a
+                # retry can still release the lock.
+                _retry_on_disconnect(self.retry_timeout)(self._lock.release)()
             except exceptions.LockError as e:
                 LOG.error("Unable to release lock '%r': %s", self, e)
                 return False
@@ -211,15 +252,41 @@ class RedisDriver(
           sentinel_fallback=<other sentinel host>:<sentinel port>&
           sentinel_fallback=<other sentinel host>:<sentinel port>
 
+    The ``ssl``, ``username`` and ``password`` options apply to the Redis
+    servers only. Connections to the sentinels use TLS only with
+    ``sentinel_ssl=true``, and authenticate only with ``sentinel_username``
+    and ``sentinel_password``.
+
     Further resources/links:
 
     - http://redis.io/
     - http://redis.io/topics/sentinel
     - http://redis.io/topics/cluster-spec
 
-    Group reads do not use transactions; group writes use atomic scripts.
-    redis-py restarts a watched transaction without limit, when the watched
-    keys change or the connection fails.
+    An operation that fails with a connection error or a timeout is tried
+    again after short random delays, for up to ``retry_timeout`` seconds
+    after its first failure. By default, that is a third of the shorter of
+    ``membership_timeout`` and ``lock_timeout``; 0 disables retries. An
+    authentication failure is not retried. Sentinels that refuse the
+    driver's credentials look like Sentinels that know no master, which is
+    retried; the first start that finds no master asks the Sentinels, and
+    fails at once if they refused. The driver disables redis-py's nested
+    retries. Group reads do not use transactions; group writes use atomic
+    scripts, so watched transactions cannot bypass this retry budget.
+
+    A try that has started always finishes. For each Sentinel and for the
+    server, it can wait up to ``socket_connect_timeout`` to connect and up
+    to ``socket_timeout`` for each reply. ``socket_timeout`` defaults to 5
+    seconds, and ``socket_connect_timeout`` to ``socket_timeout``. Lock
+    acquisition has its own blocking timeout. The retry time does not start
+    again within a call, so a blocking acquisition that fails again more
+    than ``retry_timeout`` after its first failure is not retried.
+
+    A reply can be lost after Redis applied a write. A retried lock release
+    keeps its token, so it finds the lock as its failed try left it. A
+    release whose reply was lost after Redis deleted the key still returns
+    False: the retry cannot tell that from a lock that expired or passed to
+    another owner.
 
     General recommendations/usage considerations:
 
@@ -283,8 +350,6 @@ class RedisDriver(
         [
             'db',
             'encoding',
-            # TODO(tkajinam): retry_on_timeout was deprecated in redis-py 6.0.0
-            'retry_on_timeout',
             'socket_keepalive',
             'socket_timeout',
             'socket_connect_timeout',
@@ -320,7 +385,6 @@ class RedisDriver(
     #: Client arguments that are expected to be boolean convertible.
     CLIENT_BOOL_ARGS = frozenset(
         [
-            'retry_on_timeout',
             'socket_keepalive',
             'ssl',
             'sentinel_ssl',
@@ -344,7 +408,11 @@ class RedisDriver(
     )
 
     #: Default socket timeout to use when none is provided.
-    CLIENT_DEFAULT_SOCKET_TO = 30
+    CLIENT_DEFAULT_SOCKET_TO = 5
+
+    #: Default of the ``timeout`` option, the default membership and lock
+    #: timeout.
+    DEFAULT_TIMEOUT = 30
 
     #: String used to keep a key/member alive (until it next expires).
     STILL_ALIVE = b"Not dead!"
@@ -453,13 +521,28 @@ return removed
         super().__init__(member_id, parsed_url, options)
         self._parsed_url = parsed_url
         self._encoding = self._options.get('encoding', self.DEFAULT_ENCODING)
-        timeout = self._options.get('timeout', self.CLIENT_DEFAULT_SOCKET_TO)
+        timeout = self._options.get('timeout', self.DEFAULT_TIMEOUT)
         self.timeout = int(timeout)
         self.membership_timeout = float(
             self._options.get('membership_timeout', timeout)
         )
         lock_timeout = self._options.get('lock_timeout', self.timeout)
         self.lock_timeout = int(lock_timeout)
+        # By default, a heartbeat that retries still renews the keys before
+        # they expire: tooz's Heart beats at half their timeout.
+        self.retry_timeout = float(
+            self._options.get(
+                'retry_timeout',
+                min(self.membership_timeout, self.lock_timeout) / 3,
+            )
+        )
+        if self.retry_timeout < 0:
+            raise ValueError("retry_timeout must not be negative")
+        if 'retry_on_timeout' in self._options:
+            LOG.warning(
+                'The retry_on_timeout option has no effect. Timeouts are '
+                'retried like connection errors, within retry_timeout.'
+            )
         namespace = self._options.get('namespace', self.DEFAULT_NAMESPACE)
         self._namespace = utils.to_binary(namespace, encoding=self._encoding)
         self._group_prefix = self._namespace + b"_group"
@@ -467,6 +550,7 @@ return removed
         self._groups = self._namespace + b"_groups"
         self._client: redis.Redis | None = None
         self._sentinel: sentinel.Sentinel | None = None
+        self._sentinel_auth_checked = False
         self._acquired_locks: set[RedisLock] = set()
         self._started = False
         self._server_info: dict[str, Any] = {}
@@ -513,7 +597,7 @@ return removed
         cls,
         parsed_url: netutils.SplitResult,
         options: dict[str, Any],
-        default_socket_timeout: int,
+        default_socket_timeout: float,
     ) -> tuple[redis.Redis, sentinel.Sentinel | None]:
         kwargs: dict[str, Any] = {}
         if parsed_url.hostname:
@@ -545,6 +629,15 @@ return removed
             kwargs[a] = v
         if 'socket_timeout' not in kwargs:
             kwargs['socket_timeout'] = default_socket_timeout
+        # Connecting waits for the socket timeout too, rather than for
+        # redis-py's own default of 5 seconds.
+        kwargs.setdefault('socket_connect_timeout', kwargs['socket_timeout'])
+        # The driver retries operations itself (see _retry_on_disconnect).
+        # redis-py's own retries nest: each connection attempt and each
+        # Sentinel lookup retries again, so against a server or Sentinels that
+        # stopped answering, one operation could wait for hundreds of socket
+        # timeouts.
+        kwargs['retry'] = retry.Retry(backoff.NoBackoff(), 0)
 
         # Ask the sentinel for the current master if there is a
         # sentinel arg.
@@ -561,6 +654,7 @@ return removed
             for key in kwargs:
                 if key.startswith('socket_'):
                     sentinel_kwargs[key] = kwargs[key]
+            sentinel_kwargs['retry'] = retry.Retry(backoff.NoBackoff(), 0)
             if kwargs.pop('sentinel_ssl', False):
                 sentinel_kwargs['ssl'] = True
                 for key in ('ssl_certfile', 'ssl_keyfile', 'ssl_ca_certs'):
@@ -583,11 +677,15 @@ return removed
         super()._start()
         try:
             self._client, self._sentinel = self._make_client(
-                self._parsed_url, self._options, self.timeout
+                self._parsed_url, self._options, self.CLIENT_DEFAULT_SOCKET_TO
             )
             # Check connectivity and the server version before publishing
             # this generation of clients.
-            self._server_info = self._client.info()
+            try:
+                self._server_info = self._client.info()
+            except sentinel.MasterNotFoundError:
+                self._check_sentinel_auth()
+                raise
             # Validate we have a good enough redis version we are connected
             # to so that the basic set of features we support will actually
             # work (instead of blowing up).
@@ -618,13 +716,38 @@ return removed
             raise
         self._started = True
 
+    def _check_sentinel_auth(self) -> None:
+        """Raise if the Sentinels refused the driver's credentials.
+
+        redis-py reports that as MasterNotFoundError, like a failover, which
+        is retried. So ask the Sentinels themselves. Do not ask again once
+        they did not refuse: an unreachable Sentinel makes this wait as long
+        as a lookup does.
+        """
+        if self._sentinel is None or self._sentinel_auth_checked:
+            return
+        refused = None
+        for client in self._sentinel.sentinels:
+            try:
+                client.ping()
+            except exceptions.AuthenticationError as e:
+                refused = e
+                continue
+            except (exceptions.ConnectionError, exceptions.TimeoutError):
+                continue
+            except exceptions.ResponseError:
+                pass
+            # This Sentinel accepted the credentials.
+            refused = None
+            break
+        if refused is not None:
+            raise refused
+        self._sentinel_auth_checked = True
+
     def _close_clients(self) -> None:
-        # Close the data client and each Sentinel client, even if closing
-        # one fails. Sentinel.close() does the latter only since redis-py
-        # 8.1.0.
-        clients = [self._client] if self._client else []
-        if self._sentinel:
-            clients.extend(self._sentinel.sentinels)
+        # Close the data client and the Sentinel's clients, even if closing
+        # one fails.
+        clients = [c for c in (self._client, self._sentinel) if c is not None]
         self._client = self._sentinel = None
         for redis_client in clients:
             try:
@@ -723,6 +846,7 @@ return removed
     ) -> coordination.CoordinatorResult[None]:
         script = self._get_script('create_group')
 
+        @_retry_on_disconnect(self.retry_timeout)
         def _create_group(script: RedisScript) -> None:
             encoded_group = self._encode_group_id(group_id)
             keys = [
@@ -744,6 +868,7 @@ return removed
     ) -> coordination.CoordinatorResult[None]:
         script = self._get_script('update_capabilities')
 
+        @_retry_on_disconnect(self.retry_timeout)
         def _update_capabilities(script: RedisScript) -> None:
             keys = [
                 self._encode_group_id(group_id),
@@ -767,6 +892,7 @@ return removed
         encoded_member_id = self._encode_member_id(self._member_id)
         script = self._get_script('leave_group')
 
+        @_retry_on_disconnect(self.retry_timeout)
         def _leave_group() -> None:
             result = int(
                 script(keys=[encoded_group], args=[encoded_member_id])
@@ -849,6 +975,7 @@ return removed
     def get_members(
         self, group_id: bytes
     ) -> coordination.CoordinatorResult[set[bytes]]:
+        @_retry_on_disconnect(self.retry_timeout)
         def _get_members() -> set[bytes]:
             members = self._get_live_members(group_id, False)
             return {self._decode_member_id(m) for m in members}
@@ -861,6 +988,7 @@ return removed
         encoded_group = self._encode_group_id(group_id)
         encoded_member_id = self._encode_member_id(member_id)
 
+        @_retry_on_disconnect(self.retry_timeout)
         def _get_member_capabilities() -> coordination.Capabilities | None:
             assert self._client is not None
             # Bytes, as in _get_live_members(), or None if the member is not
@@ -887,6 +1015,7 @@ return removed
     ) -> coordination.CoordinatorResult[
         dict[bytes, coordination.Capabilities | None]
     ]:
+        @_retry_on_disconnect(self.retry_timeout)
         def _get_members_with_capabilities() -> dict[
             bytes, coordination.Capabilities | None
         ]:
@@ -910,6 +1039,7 @@ return removed
         encoded_member_id = self._encode_member_id(self._member_id)
         script = self._get_script('join_group')
 
+        @_retry_on_disconnect(self.retry_timeout)
         def _join_group() -> None:
             result = int(
                 script(
@@ -932,6 +1062,7 @@ return removed
     ) -> coordination.CoordinatorResult[None]:
         script = self._get_script('delete_group')
 
+        @_retry_on_disconnect(self.retry_timeout)
         def _delete_group(script: RedisScript) -> None:
             keys = [
                 self._encode_group_id(group_id),
@@ -964,6 +1095,7 @@ return removed
         self._client.delete(self._encode_group_id(group_id))
 
     def get_groups(self) -> coordination.CoordinatorResult[list[bytes]]:
+        @_retry_on_disconnect(self.retry_timeout)
         def _get_groups() -> list[bytes]:
             assert self._client is not None
             results = []

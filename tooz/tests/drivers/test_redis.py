@@ -10,12 +10,17 @@
 #    License for the specific language governing permissions and limitations
 #    under the License.
 
+import contextlib
+import itertools
+import time
 from typing import Any
 from unittest import mock
 
 from redis import client as redis_client
 from redis.commands import core as redis_commands
+from redis import connection as redis_connection
 from redis import exceptions
+from redis import sentinel
 from testtools import testcase
 
 import tooz
@@ -36,7 +41,8 @@ _CLIENT_METHODS = (
 
 
 class TestRedis(testcase.TestCase):
-    FAKE_URL = "redis://mocked-not-really-localhost"
+    # Injected failures are not retried, so tests don't wait out a budget.
+    FAKE_URL = "redis://mocked-not-really-localhost?retry_timeout=0"
 
     def _start_coordinator(
         self, mock_client_cls: Any, member_id: bytes | None = None
@@ -154,20 +160,17 @@ class TestRedis(testcase.TestCase):
     @mock.patch("tooz.drivers.redis.sentinel.Sentinel")
     def test_stop_closes_all_sentinel_clients(self, sentinel_cls):
         manager = sentinel_cls.return_value
-        manager.sentinels = [mock.Mock(), mock.Mock()]
         coordinator, master = self._sentinel_driver(manager)
         coordinator.start()
 
         coordinator.stop()
 
         master.close.assert_called_once_with()
-        for client in manager.sentinels:
-            client.close.assert_called_once_with()
+        manager.close.assert_called_once_with()
 
     @mock.patch("tooz.drivers.redis.sentinel.Sentinel")
     def test_failed_start_closes_sentinel_clients(self, sentinel_cls):
         manager = sentinel_cls.return_value
-        manager.sentinels = [mock.Mock(), mock.Mock()]
         coordinator, master = self._sentinel_driver(manager)
         # An unsupported server version is not retried.
         master.info.return_value = {"redis_version": "1.0.0"}
@@ -175,15 +178,11 @@ class TestRedis(testcase.TestCase):
         self.assertRaises(tooz.NotImplemented, coordinator.start)
 
         master.close.assert_called_once_with()
-        for client in manager.sentinels:
-            client.close.assert_called_once_with()
+        manager.close.assert_called_once_with()
 
     @mock.patch("tooz.drivers.redis.sentinel.Sentinel")
-    def test_close_error_does_not_skip_other_sentinel_clients(
-        self, sentinel_cls
-    ):
+    def test_close_error_does_not_skip_sentinel_clients(self, sentinel_cls):
         manager = sentinel_cls.return_value
-        manager.sentinels = [mock.Mock(), mock.Mock()]
         coordinator, master = self._sentinel_driver(manager)
         coordinator.start()
         master.close.side_effect = exceptions.ConnectionError("close failed")
@@ -192,15 +191,13 @@ class TestRedis(testcase.TestCase):
             coordinator.stop()
 
         self.assertFalse(coordinator.is_started)
-        for client in manager.sentinels:
-            client.close.assert_called_once_with()
+        manager.close.assert_called_once_with()
 
     @mock.patch("tooz.drivers.redis.sentinel.Sentinel")
     def test_restart_closes_each_sentinel_generation_once(self, sentinel_cls):
         managers = [mock.Mock(), mock.Mock()]
         sentinel_cls.side_effect = managers
         for manager in managers:
-            manager.sentinels = [mock.Mock()]
             manager.master_for.return_value.info.return_value = {
                 "redis_version": "7.0.15"
             }
@@ -212,7 +209,7 @@ class TestRedis(testcase.TestCase):
 
         for manager in managers:
             manager.master_for.return_value.close.assert_called_once_with()
-            manager.sentinels[0].close.assert_called_once_with()
+            manager.close.assert_called_once_with()
 
 
 class TestRedisGroupReads(tests.TestWithCoordinator):
@@ -355,6 +352,8 @@ class TestRedisGroupReads(tests.TestWithCoordinator):
     def test_failed_removal_is_translated(self):
         _, gone = self._member({'n': 1})
         self._expire(gone)
+        # Fail at once instead of retrying each injected failure.
+        self._driver.retry_timeout = 0
         for failure, expected in (
             (
                 exceptions.ConnectionError('refused'),
@@ -381,12 +380,375 @@ class TestRedisGroupReads(tests.TestWithCoordinator):
                     self.assertTrue(self._in_group(gone))
 
 
+class _Clock:
+    """Stands in for the driver's time module: sleeping advances it."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+class TestRedisRetries(testcase.TestCase):
+    def setUp(self):
+        super().setUp()
+        # Each retry waits one second, on a clock that only sleeping moves.
+        self.clock = _Clock()
+        for patch in (
+            mock.patch.object(redis_driver, "time", self.clock),
+            mock.patch.object(
+                redis_driver._RETRY_BACKOFF, "compute", return_value=1
+            ),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def _driver(self, url, **kwargs):
+        driver = coordination.get_coordinator(url, b"member", **kwargs)
+        assert isinstance(driver, redis_driver.RedisDriver)
+        self.addCleanup(driver._executor.stop)
+        return driver
+
+    def _failed_connections(self):
+        """Fail every connection attempt, and list the port of each.
+
+        This replaces redis-py's Connection._connect, which its retries
+        call, so the list also counts any retries redis-py makes.
+        """
+        ports = []
+
+        def connect(connection):
+            ports.append(connection.port)
+            raise TimeoutError("timed out")
+
+        patch = mock.patch.object(
+            redis_connection.Connection, "_connect", connect
+        )
+        patch.start()
+        self.addCleanup(patch.stop)
+        return ports
+
+    def test_retry_timeout_option(self):
+        # A third of the shorter of the membership and lock timeouts.
+        self.assertEqual(10, self._driver("redis://host").retry_timeout)
+        driver = self._driver("redis://host?membership_timeout=15")
+        self.assertEqual(5, driver.retry_timeout)
+        driver = self._driver("redis://host?membership_timeout=120")
+        self.assertEqual(10, driver.retry_timeout)
+        driver = self._driver("redis://host?retry_timeout=0")
+        self.assertEqual(0, driver.retry_timeout)
+        self.assertRaises(
+            ValueError, self._driver, "redis://host?retry_timeout=-1"
+        )
+        driver = self._driver("redis://host?retry_timeout=2.5")
+        driver._client = mock.Mock()
+        self.assertEqual(2.5, driver.get_lock(b"name").retry_timeout)
+        # Options passed as arguments are not strings.
+        driver = self._driver(
+            "redis://host", membership_timeout=15, retry_timeout=1.0
+        )
+        self.assertEqual(1, driver.retry_timeout)
+        self.assertEqual(
+            5, self._driver("redis://host", timeout=15).retry_timeout
+        )
+
+    def test_socket_timeout_default(self):
+        def socket_timeout(url):
+            driver = self._driver(url)
+            with mock.patch("redis.Redis") as client_class:
+                client_class.return_value.info.return_value = {
+                    "redis_version": "7.0.15"
+                }
+                driver.start()
+            return client_class.call_args.kwargs["socket_timeout"]
+
+        self.assertEqual(5, socket_timeout("redis://host"))
+        # The timeout option is the membership and lock timeout only.
+        self.assertEqual(5, socket_timeout("redis://host?timeout=60"))
+        self.assertEqual(9, socket_timeout("redis://host?socket_timeout=9"))
+
+    def test_socket_connect_timeout_default(self):
+        def connect_timeouts(query):
+            """For the server, then with Sentinel for it and the Sentinels."""
+            with (
+                mock.patch("redis.Redis") as client_class,
+                mock.patch("redis.sentinel.Sentinel") as sentinel_class,
+            ):
+                for url in (
+                    f"redis://host?{query}",
+                    f"redis://host:26379?sentinel=mymaster&{query}",
+                ):
+                    driver = self._driver(url)
+                    driver._make_client(
+                        driver._parsed_url,
+                        driver._options,
+                        driver.CLIENT_DEFAULT_SOCKET_TO,
+                    )
+            sentinel_kwargs = sentinel_class.call_args.kwargs
+            return [
+                client_class.call_args.kwargs["socket_connect_timeout"],
+                sentinel_kwargs["socket_connect_timeout"],
+                sentinel_kwargs["sentinel_kwargs"]["socket_connect_timeout"],
+            ]
+
+        # Connecting waits for the socket timeout, unless told otherwise.
+        self.assertEqual([5, 5, 5], connect_timeouts(""))
+        self.assertEqual([9, 9, 9], connect_timeouts("socket_timeout=9"))
+        self.assertEqual(
+            [2, 2, 2],
+            connect_timeouts("socket_timeout=9&socket_connect_timeout=2"),
+        )
+
+    def test_connection_errors_and_timeouts_are_retried(self):
+        driver = self._driver("redis://host?retry_timeout=2.5")
+        client = driver._client = mock.Mock()
+        client.psetex.side_effect = [
+            exceptions.ConnectionError("reset"),
+            exceptions.TimeoutError("timed out"),
+            None,
+        ]
+        driver.heartbeat()
+        self.assertEqual(3, client.psetex.call_count)
+        # Tries at 0, 1, 2 and 2.5 seconds after the first failure.
+        client.psetex.reset_mock()
+        client.psetex.side_effect = exceptions.ConnectionError("reset")
+        start = self.clock.now
+        self.assertRaises(coordination.ToozConnectionError, driver.heartbeat)
+        self.assertEqual(4, client.psetex.call_count)
+        self.assertEqual(2.5, self.clock.now - start)
+        # Other errors are not retried.
+        client.psetex.reset_mock()
+        client.psetex.side_effect = exceptions.ResponseError("wrong type")
+        e = self.assertRaises(tooz.ToozError, driver.heartbeat)
+        self.assertNotIsInstance(e, coordination.ToozConnectionError)
+        self.assertEqual(1, client.psetex.call_count)
+
+    def test_authentication_failures_are_not_retried(self):
+        driver = self._driver("redis://host")
+        client = driver._client = mock.Mock()
+        failure = exceptions.AuthenticationError("invalid password")
+        client.psetex.side_effect = failure
+        e = self.assertRaises(
+            coordination.ToozConnectionError, driver.heartbeat
+        )
+        self.assertIs(failure, e.__cause__)
+        self.assertEqual(1, client.psetex.call_count)
+        # Other connection errors still are.
+        client.psetex.reset_mock()
+        client.psetex.side_effect = [
+            exceptions.BusyLoadingError("loading"),
+            None,
+        ]
+        driver.heartbeat()
+        self.assertEqual(2, client.psetex.call_count)
+
+    @contextlib.contextmanager
+    def _sentinels_without_master(self, pings):
+        """Give a driver Sentinels that find no master at first.
+
+        ``pings`` is what each Sentinel answers to every PING. Yields the
+        driver, and the mocks of the Sentinel clients and of the master
+        client.
+        """
+        no_master = sentinel.MasterNotFoundError("No master found")
+        with mock.patch("tooz.drivers.redis.sentinel.Sentinel") as cls:
+            manager = cls.return_value
+            manager.sentinels = [
+                mock.Mock(**{"ping.side_effect": itertools.repeat(ping)})
+                for ping in pings
+            ]
+            master = manager.master_for.return_value
+            master.info.side_effect = [
+                no_master,
+                no_master,
+                {"redis_version": "7.0.15"},
+            ]
+            driver = self._driver("redis://host:26379?sentinel=mymaster")
+            yield driver, manager.sentinels, master
+
+    def test_refused_sentinel_credentials_are_not_retried(self):
+        refused = exceptions.AuthenticationError("invalid password")
+        with self._sentinels_without_master(
+            [exceptions.ConnectionError("refused"), refused, refused]
+        ) as (driver, _sentinels, master):
+            # Every start fails at its first try.
+            for tries in (1, 2):
+                e = self.assertRaises(
+                    coordination.ToozConnectionError, driver.start
+                )
+                self.assertIs(refused, e.__cause__)
+                self.assertEqual(tries, master.info.call_count)
+        self.assertEqual(0, self.clock.now)
+
+    def test_missing_master_is_retried(self):
+        # During a failover, the Sentinels answer but know no master. One
+        # Sentinel that accepts the credentials is enough, and they are
+        # asked only once.
+        with self._sentinels_without_master(
+            [
+                exceptions.AuthenticationError("invalid password"),
+                exceptions.TimeoutError("timed out"),
+                True,
+                True,
+            ]
+        ) as (driver, sentinels, master):
+            driver.start()
+            self.addCleanup(driver.stop)
+        self.assertEqual(3, master.info.call_count)
+        self.assertEqual(2, self.clock.now)
+        self.assertEqual(
+            [1, 1, 1, 0], [client.ping.call_count for client in sentinels]
+        )
+
+    def test_zero_retry_timeout_does_not_retry(self):
+        for driver in (
+            self._driver("redis://host?retry_timeout=0"),
+            self._driver("redis://host", retry_timeout=0),
+        ):
+            client = driver._client = mock.Mock()
+            client.psetex.side_effect = exceptions.ConnectionError("reset")
+            self.assertRaises(
+                coordination.ToozConnectionError, driver.heartbeat
+            )
+            self.assertEqual(1, client.psetex.call_count)
+
+    def test_long_outages_keep_the_backoff_in_range(self):
+        # The real backoff, which would overflow a float after 1023
+        # failures: about 17 minutes of refused connections.
+        backoff = redis_driver._RETRY_BACKOFF
+        compute = type(backoff).compute
+        driver = self._driver("redis://host?retry_timeout=3600")
+        client = driver._client = mock.Mock()
+        refused = exceptions.ConnectionError("refused")
+        client.psetex.side_effect = [refused] * 1100 + [None]
+        with mock.patch.object(
+            backoff, "compute", side_effect=lambda n: compute(backoff, n)
+        ):
+            driver.heartbeat()
+        self.assertEqual(1101, client.psetex.call_count)
+
+    def test_retry_on_timeout_is_not_passed_on(self):
+        # It has no effect, and redis-py deprecates it.
+        with self.assertLogs('tooz.drivers.redis', level='WARNING'):
+            driver = self._driver("redis://host?retry_on_timeout=true")
+        with mock.patch("redis.Redis") as client_class:
+            client_class.return_value.info.return_value = {
+                "redis_version": "7.0.15"
+            }
+            driver.start()
+        self.assertNotIn("retry_on_timeout", client_class.call_args.kwargs)
+
+    def test_lock_operations_are_retried(self):
+        driver = self._driver("redis://host")
+        client = driver._client = mock.Mock()
+        client.delete.side_effect = [exceptions.ConnectionError("reset"), 1]
+        self.assertTrue(driver.get_lock(b"name").break_())
+        self.assertEqual(2, client.delete.call_count)
+
+    def _held_lock(self, driver):
+        """Return a lock held with the token b"ours", and its release script.
+
+        The lock is redis-py's own, on a client that never connects: only
+        the script that releases it in Redis is a mock.
+        """
+        client = driver._client = redis_client.Redis()
+        self.addCleanup(client.close)
+        lock = driver.get_lock(b"name")
+        lock._lock.local.token = b"ours"
+        release_script = lock._lock.lua_release = mock.Mock()
+        driver._acquired_locks.add(lock)
+        return lock, release_script
+
+    def test_release_retries_with_the_token(self):
+        driver = self._driver("redis://host")
+        lock, release_script = self._held_lock(driver)
+        release_script.side_effect = [exceptions.ConnectionError("reset"), 1]
+        self.assertTrue(lock.release())
+        # The retry released the lock with the same token.
+        self.assertEqual(
+            [[b"ours"]] * 2,
+            [call.kwargs["args"] for call in release_script.call_args_list],
+        )
+        self.assertIsNone(lock._lock.local.token)
+        self.assertFalse(lock.acquired)
+
+    def test_release_keeps_a_new_owners_token(self):
+        driver = self._driver("redis://host")
+        lock, release_script = self._held_lock(driver)
+
+        def acquired_meanwhile(keys, args, client):
+            lock._lock.local.token = b"theirs"
+            return 1
+
+        release_script.side_effect = acquired_meanwhile
+        self.assertTrue(lock.release())
+        self.assertEqual(b"theirs", lock._lock.local.token)
+
+    def test_group_operations_are_retried(self):
+        driver = self._driver("redis://host")
+        client = driver._client = mock.Mock()
+        driver._executor.start()
+        driver._started = True
+        client.smembers.side_effect = [
+            exceptions.TimeoutError("timed out"),
+            [b"group"],
+        ]
+        self.assertEqual([b"group"], driver.get_groups().get())
+        self.assertEqual(2, client.smembers.call_count)
+
+    def test_one_connection_per_try(self):
+        ports = self._failed_connections()
+        driver = self._driver("redis://host?retry_timeout=2")
+        self.assertRaises(coordination.ToozConnectionError, driver.start)
+        # Three tries; redis-py does not retry within a try.
+        self.assertEqual(3, len(ports))
+
+    def test_one_round_of_sentinels_per_try(self):
+        ports = self._failed_connections()
+        driver = self._driver(
+            "redis://host:26379?sentinel=mymaster&retry_timeout=1"
+            "&sentinel_fallback=host:26380&sentinel_fallback=host:26381"
+        )
+        self.assertRaises(coordination.ToozConnectionError, driver.start)
+        # Each of the two tries asks each Sentinel once for the master. The
+        # first also asks each, once, whether it refused the credentials.
+        self.assertEqual(
+            [3, 3, 3], [ports.count(port) for port in (26379, 26380, 26381)]
+        )
+
+
 class TestRedisWriteRetries(tests.TestWithCoordinator):
     def setUp(self):
         super().setUp()
         if not isinstance(self._coord, redis_driver.RedisDriver):
             self.skipTest("Redis driver only")
+        self._coord.retry_timeout = 0
         self._coord.create_group(self.group_id).get()
+
+    @contextlib.contextmanager
+    def _lost_reply(self, command):
+        """Lose the reply of the next command so named, after it ran."""
+        parse = redis_client.Redis.parse_response
+        lost: list[str] = []
+
+        def parse_response(client, connection, name, **kwargs):
+            response = parse(client, connection, name, **kwargs)
+            if name == command and not lost:
+                lost.append(name)
+                raise exceptions.ConnectionError("reply lost")
+            return response
+
+        assert isinstance(self._coord, redis_driver.RedisDriver)
+        self._coord.retry_timeout = 1
+        with mock.patch.object(
+            redis_client.Redis, "parse_response", parse_response
+        ):
+            yield
+        self.assertEqual([command], lost)
 
     def test_group_writes_do_not_watch(self):
         with mock.patch.object(
@@ -396,3 +758,68 @@ class TestRedisWriteRetries(tests.TestWithCoordinator):
         ):
             self._coord.join_group(self.group_id).get()
             self._coord.leave_group(self.group_id).get()
+
+    def _assert_write_failure_is_bounded(self, method, failure):
+        parse = redis_client.Redis.parse_response
+        attempts = []
+
+        def parse_response(client, connection, command, **kwargs):
+            response = parse(client, connection, command, **kwargs)
+            if command in ("EXISTS", "EVALSHA"):
+                # Drop a real response after WATCH on the old implementation,
+                # or after the atomic script on the new implementation.
+                attempts.append(command)
+                time.sleep(0.005)
+                raise failure
+            return response
+
+        result = None
+        try:
+            with mock.patch.object(
+                redis_client.Redis, "parse_response", parse_response
+            ):
+                result = method(self.group_id)
+                error = self.assertRaises(
+                    coordination.ToozConnectionError, result.get, timeout=0.5
+                )
+                self.assertIs(failure, error.__cause__)
+                self.assertTrue(result.done())
+                self.assertEqual(1, len(attempts))
+        finally:
+            # A failing old implementation must be allowed to leave its
+            # infinite transaction loop before the executor is stopped.
+            if result is not None:
+                try:
+                    result.get(timeout=2)
+                except tooz.ToozError:
+                    pass
+
+    def test_join_timeout_is_bounded(self):
+        self._assert_write_failure_is_bounded(
+            self._coord.join_group, exceptions.TimeoutError("reply lost")
+        )
+
+    def test_leave_disconnect_is_bounded(self):
+        self._coord.join_group(self.group_id).get()
+        self._assert_write_failure_is_bounded(
+            self._coord.leave_group, exceptions.ConnectionError("reply lost")
+        )
+
+    def test_retried_reads_and_updates_succeed(self):
+        # Each operation retries by its own decorator.
+        self._coord.join_group(self.group_id, {"v": 1}).get()
+        with self._lost_reply("EVALSHA"):
+            self._coord.update_capabilities(self.group_id, {"v": 2}).get()
+        with self._lost_reply("HGET"):
+            caps = self._coord.get_member_capabilities(
+                self.group_id, self.member_id
+            ).get()
+        self.assertEqual({"v": 2}, caps)
+        with self._lost_reply("HKEYS"):
+            members = self._coord.get_members(self.group_id).get()
+        self.assertIn(self.member_id, members)
+        with self._lost_reply("HGETALL"):
+            with_caps = self._coord.get_members_with_capabilities(
+                self.group_id
+            ).get()
+        self.assertEqual({"v": 2}, with_caps[self.member_id])
