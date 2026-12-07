@@ -59,7 +59,7 @@ def _translate_failures() -> Generator[None, None, None]:
     try:
         yield
     except (OSError, voluptuous.Invalid) as e:
-        utils.raise_with_cause(tooz.ToozError, str(e), cause=e)
+        raise tooz.ToozError(str(e)) from e
 
 
 def _convert_from_old_format(data: dict[str | bytes, Any]) -> dict[str, Any]:

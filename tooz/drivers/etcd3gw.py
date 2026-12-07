@@ -51,15 +51,11 @@ def _translate_failures(func: Callable[P, R]) -> Callable[P, R]:
         try:
             return func(*args, **kwargs)
         except etcd3gw_exc.ConnectionFailedError as e:
-            utils.raise_with_cause(
-                coordination.ToozConnectionError, str(e), cause=e
-            )
+            raise coordination.ToozConnectionError(str(e)) from e
         except etcd3gw_exc.ConnectionTimeoutError as e:
-            utils.raise_with_cause(
-                coordination.OperationTimedOut, str(e), cause=e
-            )
+            raise coordination.OperationTimedOut(str(e)) from e
         except etcd3gw_exc.Etcd3Exception as e:
-            utils.raise_with_cause(coordination.ToozError, str(e), cause=e)
+            raise coordination.ToozError(str(e)) from e
 
     return wrapper
 

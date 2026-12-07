@@ -92,7 +92,7 @@ def _translating_cursor(
         with conn.cursor() as cur:
             yield cur
     except psycopg2.Error as e:
-        utils.raise_with_cause(tooz.ToozError, _format_exception(e), cause=e)
+        raise tooz.ToozError(_format_exception(e)) from e
 
 
 class PostgresLock(locking.Lock):
@@ -299,6 +299,4 @@ class PostgresDriver(coordination.CoordinationDriver):
                 ),
             )
         except psycopg2.Error as e:
-            utils.raise_with_cause(
-                coordination.ToozConnectionError, _format_exception(e), cause=e
-            )
+            raise coordination.ToozConnectionError(_format_exception(e)) from e

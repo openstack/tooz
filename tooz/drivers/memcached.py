@@ -49,9 +49,7 @@ def _failure_translator() -> Generator[None, None, None]:
     try:
         yield
     except pymemcache_client.MemcacheUnexpectedCloseError as e:
-        utils.raise_with_cause(
-            coordination.ToozConnectionError, str(e), cause=e
-        )
+        raise coordination.ToozConnectionError(str(e)) from e
     except (TimeoutError, OSError, socket.gaierror, socket.herror) as e:
         # TODO(harlowja): get upstream pymemcache to produce a better
         # exception for these, using socket (vs. a memcache specific
@@ -59,9 +57,9 @@ def _failure_translator() -> Generator[None, None, None]:
         msg = str(e)
         if e.errno is not None:
             msg += f" (with errno {errno.errorcode[e.errno]} [{e.errno}])"
-        utils.raise_with_cause(coordination.ToozConnectionError, msg, cause=e)
+        raise coordination.ToozConnectionError(msg) from e
     except pymemcache_client.MemcacheError as e:
-        utils.raise_with_cause(tooz.ToozError, str(e), cause=e)
+        raise tooz.ToozError(str(e)) from e
 
 
 def _translate_failures(func: Callable[P, R]) -> Callable[P, R]:

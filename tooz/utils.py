@@ -20,12 +20,11 @@ from concurrent import futures
 import datetime
 import operator
 import os
-from typing import Any, NoReturn, ParamSpec, Self, TypeVar
+from typing import Any, ParamSpec, Self, TypeVar
 
 import futurist
 import msgpack
 from oslo_serialization import msgpackutils
-from oslo_utils import excutils
 
 import tooz
 
@@ -211,7 +210,7 @@ def dumps(
     try:
         return msgpackutils.dumps(data)
     except (msgpack.PackException, ValueError) as e:
-        raise_with_cause(excp_cls, str(e), cause=e)
+        raise excp_cls(str(e)) from e
 
 
 def loads(
@@ -221,37 +220,9 @@ def loads(
     try:
         return msgpackutils.loads(blob)
     except (msgpack.UnpackException, ValueError) as e:
-        raise_with_cause(excp_cls, str(e), cause=e)
+        raise excp_cls(str(e)) from e
 
 
 def millis_to_datetime(milliseconds: str | float) -> datetime.datetime:
     """Converts number of milliseconds (from epoch) into a datetime object."""
     return datetime.datetime.fromtimestamp(float(milliseconds) / 1000)
-
-
-def raise_with_cause(
-    exc_cls: type[tooz.ToozError],
-    message: str,
-    *args: Any,
-    **kwargs: Any,
-) -> NoReturn:
-    """Helper to raise + chain exceptions (when able) and associate a *cause*.
-
-    **For internal usage only.**
-
-    NOTE(harlowja): Since in py3.x exceptions can be chained (due to
-    :pep:`3134`) we should try to raise the desired exception with the given
-    *cause*.
-
-    :param exc_cls: the :py:class:`~tooz.ToozError` class to raise.
-    :param message: the text/str message that will be passed to
-                    the exceptions constructor as its first positional
-                    argument.
-    :param args: any additional positional arguments to pass to the
-                 exceptions constructor.
-    :param kwargs: any additional keyword arguments to pass to the
-                   exceptions constructor.
-    """
-    if not issubclass(exc_cls, tooz.ToozError):
-        raise ValueError("Subclass of tooz error is required")
-    excutils.raise_with_cause(exc_cls, message, *args, **kwargs)
