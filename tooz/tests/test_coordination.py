@@ -621,21 +621,21 @@ class TestAPI(tests.TestWithCoordinator):
         client2 = self._start_coordinator(member_id_test2)
         client2.join_group(self.group_id).get()
 
-        while True:
-            if self._coord.run_watchers():
-                break
+        self._coord.run_watchers()
         self.assertEqual(1, len(self.events))
         event = self.events[0]
         self.assertIsInstance(event, tooz.coordination.MemberJoinedGroup)
         self.events = []
 
-        # Force the group to disappear...
+        # Force the group to disappear intead of waiting for the member's lease
+        # to expire and accidentally passing without deleting anything.
         self._coord._destroy_group(self.group_id)
+        self.assertRaises(
+            tooz.coordination.GroupNotCreated,
+            self._coord.get_members(self.group_id).get,
+        )
 
-        while True:
-            if self._coord.run_watchers():
-                break
-
+        self._coord.run_watchers()
         self.assertEqual(1, len(self.events))
         event = self.events[0]
         self.assertIsInstance(event, tooz.coordination.MemberLeftGroup)

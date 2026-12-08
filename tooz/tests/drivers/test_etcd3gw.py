@@ -60,6 +60,20 @@ class TestEtcd3Gw(testcase.TestCase):
             timeout=42,
         )
 
+    @mock.patch('etcd3gw.client')
+    def test_destroy_group_deletes_group_prefix(self, mock_etcd3gw_client):
+        coord = tooz.coordination.get_coordinator(
+            'etcd3+http://', tooz.tests.get_random_uuid()
+        )
+
+        assert isinstance(coord, etcd3gw_driver.Etcd3Driver)
+        coord._destroy_group(b'group')
+
+        mock_etcd3gw_client.return_value.delete_prefix.assert_called_once_with(
+            'tooz/groups/group/'
+        )
+        mock_etcd3gw_client.return_value.delete.assert_not_called()
+
 
 class TestEtcd3GwLock(testcase.TestCase):
     """A lock is a key with a lease: it is held while the lease lives."""

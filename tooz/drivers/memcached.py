@@ -477,6 +477,7 @@ class MemcachedDriver(
         return MemcachedFutureResult(self._executor.submit(_leave_group))
 
     def _destroy_group(self, group_id: bytes) -> None:
+        """Should only be used in tests..."""
         self.client.delete(self._encode_group_id(group_id))
 
     def delete_group(

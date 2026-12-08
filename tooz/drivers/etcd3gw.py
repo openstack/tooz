@@ -330,7 +330,8 @@ class Etcd3Driver(
         )
 
     def _destroy_group(self, group_id: bytes) -> None:
-        self.client.delete(group_id.decode())
+        """Should only be used in tests..."""
+        self.client.delete_prefix(self._prefix_group(group_id).decode())
 
     def delete_group(
         self, group_id: bytes
