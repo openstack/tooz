@@ -759,7 +759,7 @@ class CoordinatorResult(CoordAsyncResult[T]):
             else:
                 return self._fut.result(timeout=timeout)
         except futures.TimeoutError as e:
-            utils.raise_with_cause(OperationTimedOut, str(e), cause=e)
+            raise OperationTimedOut(str(e)) from e
 
     def done(self) -> bool:
         return self._fut.done()

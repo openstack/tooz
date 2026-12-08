@@ -69,17 +69,13 @@ def _handle_failures(
                             "retry limit has been reached, aborting - %s",
                             e,
                         )
-                        utils.raise_with_cause(
-                            coordination.ToozConnectionError, str(e), cause=e
-                        )
+                        raise coordination.ToozConnectionError(str(e)) from e
                     LOG.debug("Redis connection error, will retry - %s", e)
 
                 except exceptions.TimeoutError as e:
-                    utils.raise_with_cause(
-                        coordination.ToozConnectionError, str(e), cause=e
-                    )
+                    raise coordination.ToozConnectionError(str(e)) from e
                 except exceptions.RedisError as e:
-                    utils.raise_with_cause(tooz.ToozError, str(e), cause=e)
+                    raise coordination.ToozError(str(e)) from e
             raise RuntimeError("unreachable")
 
         return wrapper
@@ -93,11 +89,9 @@ def _translate_failures() -> Iterator[None]:
     try:
         yield
     except (exceptions.ConnectionError, exceptions.TimeoutError) as e:
-        utils.raise_with_cause(
-            coordination.ToozConnectionError, str(e), cause=e
-        )
+        raise coordination.ToozConnectionError(str(e)) from e
     except exceptions.RedisError as e:
-        utils.raise_with_cause(tooz.ToozError, str(e), cause=e)
+        raise coordination.ToozError(str(e)) from e
 
 
 class RedisLock(locking.Lock):

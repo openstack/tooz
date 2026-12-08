@@ -64,9 +64,7 @@ class ZooKeeperLock(locking.Lock):
         ):
             return False
         except exceptions.KazooException as e:
-            utils.raise_with_cause(
-                tooz.ToozError, f"operation error: {e}", cause=e
-            )
+            raise tooz.ToozError(f"operation error: {e}") from e
 
     def acquire(
         self,
@@ -178,17 +176,13 @@ class KazooDriver(coordination.CoordinationDriverCachedRunWatchers):
         try:
             self._coord.start(timeout=self.timeout)
         except self._coord.handler.timeout_exception as e:
-            utils.raise_with_cause(
-                coordination.ToozConnectionError,
-                f"Operational error: {e}",
-                cause=e,
-            )
+            raise coordination.ToozConnectionError(
+                f"Operational error: {e}"
+            ) from e
         try:
             self._coord.ensure_path(self._base_path())
         except exceptions.KazooException as e:
-            utils.raise_with_cause(
-                tooz.ToozError, f"Operational error: {e}", cause=e
-            )
+            raise tooz.ToozError(f"Operational error: {e}") from e
         self._leader_locks: dict[bytes, kazoo_lock.Lock] = {}
 
     def _stop(self) -> None:
@@ -208,19 +202,15 @@ class KazooDriver(coordination.CoordinationDriverCachedRunWatchers):
             try:
                 async_result.get(block=True, timeout=timeout)
             except timeout_exception as e:
-                utils.raise_with_cause(
-                    coordination.OperationTimedOut, str(e), cause=e
-                )
+                raise coordination.OperationTimedOut(str(e)) from e
             except exceptions.NodeExistsError:
                 raise coordination.GroupAlreadyExist(group_id)
             except exceptions.NoNodeError as e:
-                utils.raise_with_cause(
-                    tooz.ToozError,
-                    f"Tooz namespace '{self._namespace}' has not been created",
-                    cause=e,
-                )
+                raise tooz.ToozError(
+                    f"Tooz namespace '{self._namespace}' has not been created"
+                ) from e
             except exceptions.ZookeeperError as e:
-                utils.raise_with_cause(tooz.ToozError, str(e), cause=e)
+                raise tooz.ToozError(str(e)) from e
 
         return ZooAsyncResult(
             async_result,
@@ -243,15 +233,13 @@ class KazooDriver(coordination.CoordinationDriverCachedRunWatchers):
             try:
                 async_result.get(block=True, timeout=timeout)
             except timeout_exception as e:
-                utils.raise_with_cause(
-                    coordination.OperationTimedOut, str(e), cause=e
-                )
+                raise coordination.OperationTimedOut(str(e)) from e
             except exceptions.NoNodeError:
                 raise coordination.GroupNotCreated(group_id)
             except exceptions.NotEmptyError:
                 raise coordination.GroupNotEmpty(group_id)
             except exceptions.ZookeeperError as e:
-                utils.raise_with_cause(tooz.ToozError, str(e), cause=e)
+                raise tooz.ToozError(str(e)) from e
 
         return ZooAsyncResult(
             async_result,
@@ -281,15 +269,13 @@ class KazooDriver(coordination.CoordinationDriverCachedRunWatchers):
             try:
                 async_result.get(block=True, timeout=timeout)
             except timeout_exception as e:
-                utils.raise_with_cause(
-                    coordination.OperationTimedOut, str(e), cause=e
-                )
+                raise coordination.OperationTimedOut(str(e)) from e
             except exceptions.NodeExistsError:
                 raise coordination.MemberAlreadyExist(group_id, member_id)
             except exceptions.NoNodeError:
                 raise coordination.GroupNotCreated(group_id)
             except exceptions.ZookeeperError as e:
-                utils.raise_with_cause(tooz.ToozError, str(e), cause=e)
+                raise tooz.ToozError(str(e)) from e
 
             self._joined_groups.add(group_id)
 
@@ -309,13 +295,11 @@ class KazooDriver(coordination.CoordinationDriverCachedRunWatchers):
         try:
             self._coord.get(base_path)
         except self._timeout_exception as e:
-            utils.raise_with_cause(
-                coordination.OperationTimedOut, str(e), cause=e
-            )
+            raise coordination.OperationTimedOut(str(e)) from e
         except exceptions.NoNodeError:
             pass
         except exceptions.ZookeeperError as e:
-            utils.raise_with_cause(tooz.ToozError, str(e), cause=e)
+            raise tooz.ToozError(str(e)) from e
         return self.timeout
 
     def leave_group(self, group_id: bytes) -> ZooAsyncResult[None]:
@@ -333,13 +317,11 @@ class KazooDriver(coordination.CoordinationDriverCachedRunWatchers):
             try:
                 async_result.get(block=True, timeout=timeout)
             except timeout_exception as e:
-                utils.raise_with_cause(
-                    coordination.OperationTimedOut, str(e), cause=e
-                )
+                raise coordination.OperationTimedOut(str(e)) from e
             except exceptions.NoNodeError:
                 raise coordination.MemberNotJoined(group_id, member_id)
             except exceptions.ZookeeperError as e:
-                utils.raise_with_cause(tooz.ToozError, str(e), cause=e)
+                raise tooz.ToozError(str(e)) from e
 
             self._joined_groups.discard(group_id)
 
@@ -365,13 +347,11 @@ class KazooDriver(coordination.CoordinationDriverCachedRunWatchers):
             try:
                 members_ids = async_result.get(block=True, timeout=timeout)
             except timeout_exception as e:
-                utils.raise_with_cause(
-                    coordination.OperationTimedOut, str(e), cause=e
-                )
+                raise coordination.OperationTimedOut(str(e)) from e
             except exceptions.NoNodeError:
                 raise coordination.GroupNotCreated(group_id)
             except exceptions.ZookeeperError as e:
-                utils.raise_with_cause(tooz.ToozError, str(e), cause=e)
+                raise tooz.ToozError(str(e)) from e
             else:
                 return {m.encode('ascii') for m in members_ids}
 
@@ -401,13 +381,11 @@ class KazooDriver(coordination.CoordinationDriverCachedRunWatchers):
             try:
                 async_result.get(block=True, timeout=timeout)
             except timeout_exception as e:
-                utils.raise_with_cause(
-                    coordination.OperationTimedOut, str(e), cause=e
-                )
+                raise coordination.OperationTimedOut(str(e)) from e
             except exceptions.NoNodeError:
                 raise coordination.MemberNotJoined(group_id, member_id)
             except exceptions.ZookeeperError as e:
-                utils.raise_with_cause(tooz.ToozError, str(e), cause=e)
+                raise tooz.ToozError(str(e)) from e
 
         return ZooAsyncResult(
             async_result,
@@ -434,13 +412,11 @@ class KazooDriver(coordination.CoordinationDriverCachedRunWatchers):
             try:
                 capabilities = async_result.get(block=True, timeout=timeout)[0]
             except timeout_exception as e:
-                utils.raise_with_cause(
-                    coordination.OperationTimedOut, str(e), cause=e
-                )
+                raise coordination.OperationTimedOut(str(e)) from e
             except exceptions.NoNodeError:
                 raise coordination.MemberNotJoined(group_id, member_id)
             except exceptions.ZookeeperError as e:
-                utils.raise_with_cause(tooz.ToozError, str(e), cause=e)
+                raise tooz.ToozError(str(e)) from e
             else:
                 return cast(
                     coordination.Capabilities, utils.loads(capabilities)
@@ -470,13 +446,11 @@ class KazooDriver(coordination.CoordinationDriverCachedRunWatchers):
             try:
                 members_ids = async_result.get(block=True, timeout=timeout)
             except timeout_exception as e:
-                utils.raise_with_cause(
-                    coordination.OperationTimedOut, str(e), cause=e
-                )
+                raise coordination.OperationTimedOut(str(e)) from e
             except exceptions.NoNodeError:
                 raise coordination.GroupNotCreated(group_id)
             except exceptions.ZookeeperError as e:
-                utils.raise_with_cause(tooz.ToozError, str(e), cause=e)
+                raise tooz.ToozError(str(e)) from e
 
             # Queue every member's read before waiting for the first: kazoo's
             # connection thread sends them back to back, instead of one round
@@ -493,7 +467,7 @@ class KazooDriver(coordination.CoordinationDriverCachedRunWatchers):
                 except exceptions.NoNodeError:
                     continue
                 except exceptions.ZookeeperError as e:
-                    utils.raise_with_cause(tooz.ToozError, str(e), cause=e)
+                    raise tooz.ToozError(str(e)) from e
                 caps = utils.loads(data) if data else None
                 result[member_id] = cast(
                     coordination.Capabilities | None, caps
@@ -526,13 +500,11 @@ class KazooDriver(coordination.CoordinationDriverCachedRunWatchers):
                     block=True, timeout=timeout
                 )
             except timeout_exception as e:
-                utils.raise_with_cause(
-                    coordination.OperationTimedOut, str(e), cause=e
-                )
+                raise coordination.OperationTimedOut(str(e)) from e
             except exceptions.NoNodeError:
                 raise coordination.MemberNotJoined(group_id, member_id)
             except exceptions.ZookeeperError as e:
-                utils.raise_with_cause(tooz.ToozError, str(e), cause=e)
+                raise tooz.ToozError(str(e)) from e
             else:
                 member_info = {
                     'capabilities': utils.loads(capabilities),
@@ -564,17 +536,13 @@ class KazooDriver(coordination.CoordinationDriverCachedRunWatchers):
                     block=True, timeout=timeout
                 )
             except timeout_exception as e:
-                utils.raise_with_cause(
-                    coordination.OperationTimedOut, str(e), cause=e
-                )
+                raise coordination.OperationTimedOut(str(e)) from e
             except exceptions.NoNodeError as e:
-                utils.raise_with_cause(
-                    tooz.ToozError,
+                raise tooz.ToozError(
                     f"Tooz namespace '{self._namespace}' has not been created",
-                    cause=e,
-                )
+                ) from e
             except exceptions.ZookeeperError as e:
-                utils.raise_with_cause(tooz.ToozError, str(e), cause=e)
+                raise tooz.ToozError(str(e)) from e
             else:
                 return [g.encode('ascii') for g in group_ids]
 

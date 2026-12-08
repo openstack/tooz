@@ -45,9 +45,7 @@ class KubernetesLock(locking.Lock):
                 return True
         except k8s_exc.ApiException as e:
             if "Reason: Not Found" not in str(e):
-                utils.raise_with_cause(
-                    tooz.ToozError, f"operation error: {e!s}", cause=e
-                )
+                raise tooz.ToozError(f"operation error: {e!s}") from e
         return False
 
     # FIXME(stephenfin): We are missing a timeout parameter here

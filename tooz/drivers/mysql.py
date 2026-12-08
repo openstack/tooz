@@ -87,7 +87,7 @@ class MySQLLock(locking.Lock):
                     self.acquired = True
                     return True
             except pymysql.MySQLError as e:
-                utils.raise_with_cause(tooz.ToozError, str(e), cause=e)
+                raise tooz.ToozError(str(e)) from e
 
             if blocking:
                 raise _retry.TryAgain
@@ -114,7 +114,7 @@ class MySQLLock(locking.Lock):
             self._conn.close()
             return True
         except pymysql.MySQLError as e:
-            utils.raise_with_cause(tooz.ToozError, str(e), cause=e)
+            raise tooz.ToozError(str(e)) from e
 
     def __del__(self) -> None:
         if self.acquired:
@@ -280,6 +280,4 @@ class MySQLDriver(coordination.CoordinationDriver):
                     defer_connect=defer_connect,
                 )
         except (pymysql.err.OperationalError, pymysql.err.InternalError) as e:
-            utils.raise_with_cause(
-                coordination.ToozConnectionError, str(e), cause=e
-            )
+            raise coordination.ToozConnectionError(str(e)) from e
