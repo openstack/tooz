@@ -766,6 +766,23 @@ class TestRedisRetries(testcase.TestCase):
         # 4 seconds waiting, then 1 second before the retry.
         self.assertEqual([10, 5], timeouts)
 
+    def test_acquire_retry_after_the_timeout_gives_up(self):
+        driver = self._driver("redis://host")
+        client = driver._client = mock.Mock()
+        client.get.return_value = None
+        lock = driver.get_lock(b"name")
+        lock._lock = mock.Mock(local=types.SimpleNamespace(token=None))
+
+        def acquire(blocking, blocking_timeout, token):
+            self.clock.sleep(4)
+            raise exceptions.ConnectionError("reset")
+
+        lock._lock.acquire.side_effect = acquire
+        self.assertFalse(lock.acquire(blocking=3))
+        # The retry found the lock free, and made no try after the timeout.
+        self.assertEqual(1, lock._lock.acquire.call_count)
+        self.assertFalse(lock.acquired)
+
     def test_group_operations_are_retried(self):
         driver = self._driver("redis://host")
         client = driver._client = mock.Mock()

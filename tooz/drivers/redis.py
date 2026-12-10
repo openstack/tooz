@@ -204,7 +204,10 @@ class RedisLock(locking.Lock):
             blocking_timeout = None
             if deadline is not None:
                 # A retry waits only for what is left of the timeout.
-                blocking_timeout = max(0.0, deadline - time.monotonic())
+                blocking_timeout = deadline - time.monotonic()
+                if retried and blocking_timeout <= 0:
+                    # redis-py would still try once: the time is up.
+                    return False
             return bool(
                 self._lock.acquire(
                     blocking=blocking,
