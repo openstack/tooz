@@ -20,6 +20,14 @@ upgrade:
     longer, as ``socket_connect_timeout`` defaults to it; set
     ``socket_connect_timeout`` to override this.
   - |
+    A Redis join, leave, group creation or group deletion that is retried
+    after a failed try, and finds its work already done, now reports
+    success and logs a warning. It used to raise ``MemberAlreadyExist``,
+    ``MemberNotJoined``, ``GroupAlreadyExist`` and ``GroupNotCreated``,
+    respectively, even when only the reply to the failed try was lost. The
+    warning can also mean that another coordinator with the same member ID,
+    or working on the same group, did it first.
+  - |
     The Redis driver's deprecated ``retry_on_timeout`` option no longer has
     any effect, and setting it logs a warning. Timeouts are retried like
     connection errors, within ``retry_timeout``.
