@@ -18,11 +18,13 @@ from collections.abc import Callable, Iterator
 from concurrent import futures
 import contextlib
 import functools
+import itertools
 import logging
 import string
 import threading
 import time
 from typing import Any, ParamSpec, TypeVar, cast
+import uuid
 
 from oslo_utils import netutils
 from oslo_utils import strutils
@@ -163,7 +165,6 @@ class RedisLock(locking.Lock):
     def break_(self) -> bool:
         return bool(self._client.delete(self.name))
 
-    @_handle_failures()
     def acquire(
         self,
         blocking: bool | float = True,
@@ -173,9 +174,47 @@ class RedisLock(locking.Lock):
         if shared:
             raise tooz.NotImplemented("not implemented")
         blocking, timeout = utils.convert_blocking(blocking, timeout)
-        acquired = self._lock.acquire(
-            blocking=blocking, blocking_timeout=timeout
-        )
+        deadline = None if timeout is None else time.monotonic() + timeout
+        # Every try uses the same token: a try whose reply was lost may have
+        # taken the lock with it. redis-py would make a new one per call.
+        token = uuid.uuid4().hex
+        # The lock stores the token as the client encodes it. The encoder is
+        # untyped.
+        encoder: Any = self._client.get_encoder()
+        encoded_token: bytes = encoder.encode(token)
+        tries = itertools.count()
+
+        @_retry_on_disconnect(self.retry_timeout)
+        def _acquire() -> bool:
+            retried = next(tries) > 0
+            if retried and self._client.get(self.name) == encoded_token:
+                # A failed try took the lock, perhaps long ago. Renew it, so
+                # that the caller gets it for the whole lock timeout.
+                held_token = self._lock.local.token
+                self._lock.local.token = encoded_token
+                try:
+                    self._lock.reacquire()
+                    return True
+                except exceptions.LockNotOwnedError:
+                    # It expired in the meantime: acquire it again.
+                    self._lock.local.token = held_token
+                except BaseException:
+                    self._lock.local.token = held_token
+                    raise
+            blocking_timeout = None
+            if deadline is not None:
+                # A retry waits only for what is left of the timeout.
+                blocking_timeout = max(0.0, deadline - time.monotonic())
+            return bool(
+                self._lock.acquire(
+                    blocking=blocking,
+                    blocking_timeout=blocking_timeout,
+                    token=token,
+                )
+            )
+
+        with _translate_failures():
+            acquired = _acquire()
         if acquired:
             with self._exclusive_access:
                 self._coord._acquired_locks.add(self)
@@ -282,11 +321,15 @@ class RedisDriver(
     again within a call, so a blocking acquisition that fails again more
     than ``retry_timeout`` after its first failure is not retried.
 
-    A reply can be lost after Redis applied a write. A retried lock release
-    keeps its token, so it finds the lock as its failed try left it. A
-    release whose reply was lost after Redis deleted the key still returns
-    False: the retry cannot tell that from a lock that expired or passed to
-    another owner.
+    A reply can be lost after Redis applied a write. A retried lock
+    acquisition or release keeps its token, so it finds the lock as its
+    failed try left it. An acquisition that finds the lock taken by its
+    failed try renews it for a whole ``lock_timeout``. If an acquisition
+    runs out of retries after a lost reply, Redis can still hold the lock
+    with its token until the lock expires, ``lock_timeout`` after it was
+    taken. A release whose reply was lost after Redis deleted the key still
+    returns False: the retry cannot tell that from a lock that expired or
+    passed to another owner.
 
     General recommendations/usage considerations:
 
