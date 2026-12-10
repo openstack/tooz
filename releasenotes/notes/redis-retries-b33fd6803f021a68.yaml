@@ -1,4 +1,28 @@
 ---
+features:
+  - |
+    The Redis driver has a new ``retry_timeout`` option that indicates for how
+    many seconds an operation is tried again after a connection error or a
+    timeout, counted from its first failure. It defaults to a third of the
+    shorter of ``membership_timeout`` and ``lock_timeout``, which is 10
+    seconds by default. 0 disables retries.
+upgrade:
+  - |
+    The Redis driver now applies one retry budget to each operation,
+    ``retry_timeout``, instead of nested retries. A try that has started
+    always finishes, and blocking lock acquisition keeps its own timeout.
+  - |
+    The Redis driver's socket timeout now defaults to 5 seconds for both
+    the server and for each Sentinel. It used to default to the ``timeout``
+    option, 30 seconds by default, which now only sets the default
+    membership and lock timeouts. Set ``socket_timeout`` to keep a longer
+    socket timeout. A longer ``socket_timeout`` now also makes connecting wait
+    longer, as ``socket_connect_timeout`` defaults to it; set
+    ``socket_connect_timeout`` to override this.
+  - |
+    The Redis driver's deprecated ``retry_on_timeout`` option no longer has
+    any effect, and setting it logs a warning. Timeouts are retried like
+    connection errors, within ``retry_timeout``.
 issues:
   - |
     With Redis Sentinel and Redis older than 7.0, writes done by scripts
